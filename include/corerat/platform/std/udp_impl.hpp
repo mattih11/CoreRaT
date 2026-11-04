@@ -10,7 +10,6 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
-#include <time.h>
 #include <unistd.h>
 
 namespace corerat::detail {
@@ -43,12 +42,6 @@ inline int udp_prepare(int fd, const sockaddr_in& peer) noexcept {
     if (error == 0 && ::connect(probe, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) < 0) error = errno;
     if (::close(probe) < 0 && error == 0) error = errno;
     return error;
-}
-inline int udp_now(uint64_t& timestamp) noexcept {
-    timespec now{};
-    if (::clock_gettime(CLOCK_MONOTONIC, &now) < 0) return errno;
-    timestamp = static_cast<uint64_t>(now.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(now.tv_nsec);
-    return 0;
 }
 inline ssize_t udp_send(int fd, std::span<const std::byte> bytes, const sockaddr_in& peer) noexcept {
     return ::sendto(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL,

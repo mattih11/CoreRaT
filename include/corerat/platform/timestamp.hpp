@@ -4,6 +4,7 @@
  *
  * Provides platform-selectable abstractions for:
  * - Getting current time (via Time::now())
+ * - Checked local monotonic correlation (read_monotonic(), independent of Time)
  * - Sleeping (Time::sleep(), Time::sleep_until(), Time::yield())
  * - Converting between time units
  * - Timestamp comparisons and arithmetic
@@ -17,6 +18,7 @@
 
 #include "duration.hpp"
 #include "platform.hpp"
+#include "monotonic_clock.hpp"
 
 #include <cstdint>
 

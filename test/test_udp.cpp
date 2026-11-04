@@ -3,6 +3,9 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <tuple>
+#include <type_traits>
 
 #if defined(CORERAT_PLATFORM_STD)
 #include <corerat/platform/timestamp.hpp>
@@ -21,12 +24,24 @@ void check(bool valid, const char* message) {
 #if defined(CORERAT_PLATFORM_STD)
 volatile std::sig_atomic_t interrupted = 0;
 int route_error = 0;
+int clock_error = 0;
+bool synthetic_clock = false;
+timespec clock_value{};
 void interrupt(int) { interrupted = 1; }
 #endif
 }
 
 #if defined(CORERAT_PLATFORM_STD)
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* stamp) {
+    if (clock == CLOCK_MONOTONIC && (synthetic_clock || clock_error != 0)) {
+        *stamp = clock_value;
+        if (clock_error != 0) { errno = clock_error; return -1; }
+        return 0;
+    }
+    return __real_clock_gettime(clock, stamp);
+}
 extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t length) {
     if (route_error != 0) { errno = route_error; return -1; }
     return __real_connect(fd, address, length);
@@ -86,10 +101,12 @@ int main() {
     check(receiver.receive(output).error == UdpError::WouldBlock, "nonblocking receive");
     check(receiver.receive(output, Duration{-1}).error == UdpError::InvalidArgument, "no infinite wait");
     check(receiver.receive({}).error == UdpError::InvalidArgument, "nonempty receive buffer required");
-    uint64_t before = 0, after = 0;
-    check(detail::udp_now(before) == 0, "timeout start clock");
+    auto before = read_monotonic();
+    check(static_cast<bool>(before), "timeout start clock");
     check(receiver.receive(output, Milliseconds(20)).error == UdpError::Timeout, "finite receive timeout");
-    check(detail::udp_now(after) == 0 && after - before >= 20'000'000 && after - before < 1'000'000'000,
+    auto after = read_monotonic();
+    check(after && after.timestamp_ns - before.timestamp_ns >= 20'000'000
+        && after.timestamp_ns - before.timestamp_ns < 1'000'000'000,
         "timeout waits requested duration, not immediate or unbounded");
     struct sigaction action{}, previous{};
     action.sa_handler = interrupt;
@@ -107,15 +124,46 @@ int main() {
     const auto sent = sender.send_to(data, peer);
     check(sent && sent.bytes == data.size(), "full datagram send");
     Time::set_clock_source(Time::ClockSource::REALTIME_CLOCK);
-    check(detail::udp_now(before) == 0, "timestamp lower bound");
+    before = read_monotonic();
+    check(static_cast<bool>(before), "timestamp lower bound");
     const auto received = receiver.receive(output, Milliseconds(100));
-    check(detail::udp_now(after) == 0 && received.received_at_ns >= before
-        && received.received_at_ns <= after, "UDP clock independent of Time clock selection");
+    after = read_monotonic();
+    check(after && received.received_at_ns >= before.timestamp_ns
+        && received.received_at_ns <= after.timestamp_ns, "UDP clock independent of Time clock selection");
     Time::set_clock_source(Time::ClockSource::STEADY_CLOCK);
     check(received && received.bytes == data.size() && received.peer == sender.local_endpoint()
         && output == data && received.received_at_ns != 0, "datagram and source roundtrip");
     check(received.clock_domain == UdpClockDomain::LinuxMonotonic
         && received.timestamp_source == UdpTimestampSource::UserspaceAfterReceive, "timestamp provenance");
+    static_assert(std::is_same_v<UdpClockDomain, ClockDomain>);
+    for (const auto& [stamp, native, expected] : {
+             std::tuple{timespec{.tv_sec = 12, .tv_nsec = 34}, 0, uint64_t{12'000'000'034}},
+             std::tuple{timespec{}, 0, uint64_t{0}},
+             std::tuple{timespec{}, EIO, uint64_t{0}},
+             std::tuple{timespec{.tv_sec = -1, .tv_nsec = 0}, EINVAL, uint64_t{0}},
+             std::tuple{timespec{.tv_sec = 1, .tv_nsec = 1'000'000'000}, EINVAL, uint64_t{0}}}) {
+        check(static_cast<bool>(sender.send_to(data, peer)), "queue timestamp propagation packet");
+        synthetic_clock = true;
+        clock_value = stamp;
+        clock_error = native == EIO ? native : 0;
+        const auto result = receiver.receive(output);
+        synthetic_clock = false;
+        clock_error = 0;
+        check(result.error == (native == 0 ? UdpError::None : UdpError::System)
+            && result.native_error == native && result.received_at_ns == expected
+            && result.bytes == (native == 0 ? data.size() : 0), "shared clock value/error reaches UDP");
+        check(receiver.receive(output).error == UdpError::WouldBlock, "timestamp failure consumes packet");
+    }
+    constexpr auto overflow_seconds = std::numeric_limits<uint64_t>::max() / 1'000'000'000 + 1;
+    if constexpr (std::in_range<time_t>(overflow_seconds)) {
+        check(static_cast<bool>(sender.send_to(data, peer)), "queue conversion overflow packet");
+        synthetic_clock = true;
+        clock_value = {.tv_sec = static_cast<time_t>(overflow_seconds), .tv_nsec = 0};
+        const auto result = receiver.receive(output);
+        synthetic_clock = false;
+        check(result.error == UdpError::System && result.native_error == EOVERFLOW
+            && result.bytes == 0 && result.received_at_ns == 0, "UDP shared clock conversion overflow");
+    }
     check(static_cast<bool>(sender.send_to({}, peer)), "zero-length datagram send");
     const auto empty = receiver.receive(output, Milliseconds(100));
     check(empty && empty.bytes == 0, "zero-length datagram is not EOF");

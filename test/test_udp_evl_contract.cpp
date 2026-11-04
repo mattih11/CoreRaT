@@ -12,7 +12,8 @@ int port_error = 0, query_error = 0, solicit_error = 0, send_error = 0, receive_
 int mtu = 1500, socket_type = 0, send_flags = 0, receive_flags = 0, result_flags = 0;
 int socket_error = 0, option_error = 0;
 bool inband = true, attached = true, driver = true;
-timespec deadline{};
+timespec deadline{}, clock_value{.tv_sec = 12, .tv_nsec = 999'000'000};
+int clock_reads = 0;
 const corerat::UdpEndpoint peer{.address = {10, 77, 0, 2}, .port = 5001};
 
 void check(bool valid, const char* message) {
@@ -36,7 +37,8 @@ int __wrap_evl_net_solicit(int, const sockaddr*, int flags) {
 }
 int __wrap_evl_read_clock(int clock, timespec* now) {
     check(clock == EVL_CLOCK_MONOTONIC, "EVL local monotonic clock");
-    *now = {.tv_sec = 12, .tv_nsec = 999'000'000};
+    ++clock_reads;
+    *now = clock_value;
     return -clock_error;
 }
 int __wrap_socket(int domain, int type, int protocol) {
@@ -140,10 +142,19 @@ int main() {
         "pinned backend capabilities");
     check(static_cast<bool>(socket.prepare_peer(peer)), "checked preparation");
     attached = false;
+    const auto clock_before = clock_reads;
+    const auto unattached_clock = read_monotonic();
+    check(unattached_clock.error == ClockError::NotAttached && unattached_clock.native_error == EPERM
+        && unattached_clock.timestamp_ns == 0 && clock_reads == clock_before,
+        "unattached clock cannot reach pre-initialization libevl fallback");
     check(socket.send_to(packet, peer).error == UdpError::NotAttached
         && socket.receive(packet).error == UdpError::NotAttached && send_calls == 0 && receive_calls == 0,
         "unattached thread cannot enter OOB I/O");
     attached = true;
+    check(static_cast<bool>(read_monotonic()), "attached clock works in-band");
+    inband = false;
+    check(static_cast<bool>(read_monotonic()), "attached clock works out-of-band without a stage switch");
+    inband = true;
     check(socket.send_to({}, peer).error == UdpError::EmptyDatagramUnsupported && send_calls == 0,
         "r56 empty send must not claim delivery");
     check(static_cast<bool>(socket.send_to(packet, peer)), "OOB send");
@@ -184,6 +195,46 @@ int main() {
     check(socket.receive(packet, Milliseconds(1)).native_error == EIO && receive_calls == calls,
         "clock failure prevents wait");
     clock_error = 0;
+    const auto original_clock = clock_value;
+    clock_value = {.tv_sec = -1, .tv_nsec = 0};
+    check(socket.receive(packet, Milliseconds(1)).native_error == EINVAL && receive_calls == calls,
+        "invalid shared clock prevents deadline wait");
+    constexpr auto signed_max = std::numeric_limits<int64_t>::max();
+    clock_value = {.tv_sec = signed_max / 1'000'000'000, .tv_nsec = signed_max % 1'000'000'000};
+    check(socket.receive(packet, Nanoseconds(1)).native_error == EOVERFLOW && receive_calls == calls,
+        "signed EVL deadline limit remains narrower than checked uint64 clock");
+    --clock_value.tv_nsec;
+    check(static_cast<bool>(socket.receive(packet, Nanoseconds(1)))
+        && deadline.tv_sec == signed_max / 1'000'000'000
+        && deadline.tv_nsec == signed_max % 1'000'000'000, "exact signed EVL deadline boundary accepted");
+    constexpr auto unsigned_max = std::numeric_limits<uint64_t>::max();
+    clock_value = {.tv_sec = static_cast<time_t>(unsigned_max / 1'000'000'000),
+                   .tv_nsec = static_cast<long>(unsigned_max % 1'000'000'000)};
+    const auto full_range = socket.receive(packet);
+    check(full_range && full_range.received_at_ns == unsigned_max && receive_flags == MSG_DONTWAIT,
+        "nonblocking receive permits full checked clock range");
+    const auto reads_before_overflow = receive_calls;
+    check(socket.receive(packet, Nanoseconds(1)).native_error == EOVERFLOW
+        && receive_calls == reads_before_overflow, "unsigned-valid clock cannot overflow signed deadline ABI");
+    clock_value = original_clock;
+    for (const int error : {EIO, EINVAL, EOVERFLOW}) {
+        clock_error = error == EIO ? error : 0;
+        if (error == EINVAL) clock_value.tv_nsec = -1;
+        if (error == EOVERFLOW) clock_value.tv_sec = std::numeric_limits<time_t>::max();
+        const auto result = socket.receive(packet);
+        check(result.error == UdpError::System && result.native_error == error
+            && result.bytes == 0 && result.received_at_ns == 0,
+            "post-receive shared clock failure returns no UDP timestamp or bytes");
+        clock_value = original_clock;
+    }
+    clock_error = 0;
+    clock_value = {};
+    const auto zero = socket.receive(packet);
+    check(zero && zero.received_at_ns == 0 && zero.clock_domain == ClockDomain::EvlMonotonic,
+        "zero receive timestamp is a valid shared-clock success");
+    check(static_cast<bool>(socket.receive(packet, Nanoseconds(1)))
+        && deadline.tv_sec == 0 && deadline.tv_nsec == 1, "zero clock plus positive wait is not infinite");
+    clock_value = original_clock;
     receive_error = ETIMEDOUT;
     check(socket.receive(packet, Milliseconds(2)).error == UdpError::Timeout, "EVL timeout");
     receive_error = EAGAIN;

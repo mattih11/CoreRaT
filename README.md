@@ -13,7 +13,7 @@ CoreRaT provides three independently usable layers:
 
 | Layer | Headers | What it does |
 |---|---|---|
-| **Platform** | `include/corerat/platform/` | `Thread`, `Mutex`, `Timestamp`, `Duration`, `UdpSocket` — backed by standard Linux (default) or Xenomai 4 EVL primitives |
+| **Platform** | `include/corerat/platform/` | `Thread`, `Mutex`, `Timestamp`, `Duration`, `read_monotonic`, `UdpSocket` — backed by standard Linux (default) or Xenomai 4 EVL primitives |
 | **Messaging** | `include/corerat/messaging/` | Compile-time `MessageRegistry<>`, `WireMessage<T>`, `WireHeader` (RACK-compatible wire format), `MessageDefinition<>` |
 | **IPC** | `include/corerat/ipc/` | `Mailbox<>` with three backends: TiMS TCP, EVL SHM, EVL OOB UDP |
 | **Logging** | `include/corerat/logging/` | `RtLogger<>` — OOB-safe ring-buffer logger with `<<` stream API, `TerminalSink`, `TimsSink` |
@@ -36,6 +36,106 @@ CommRaT
 |---|---|---|---|
 | `STD` (default) | `std::thread`, `std::mutex` | `std::chrono` | TiMS TCP sockets |
 | `EVL` | `pthread` + `evl_attach_self`, `evl_mutex`, `evl_event` | `evl_read_clock` | EVL OOB ring buffer or OOB UDP |
+
+### Checked platform-monotonic clock
+
+Include [`<corerat/platform/monotonic_clock.hpp>`](include/corerat/platform/monotonic_clock.hpp)
+and link `CoreRaT::corerat`. The timing umbrella
+[`<corerat/platform/timestamp.hpp>`](include/corerat/platform/timestamp.hpp)
+also exposes this additive API:
+
+```cpp
+enum class ClockDomain { LinuxMonotonic, EvlMonotonic };
+enum class ClockError { None, Native, NotAttached, InvalidValue, Overflow };
+
+struct MonotonicReadResult {
+    ClockError error;          // None on success
+    int native_error;          // zero on success, positive errno on failure
+    uint64_t timestamp_ns;     // valid only on success
+    ClockDomain domain;        // local platform clock, including on failure
+    explicit operator bool() const noexcept; // error == ClockError::None
+};
+
+[[nodiscard]] MonotonicReadResult read_monotonic() noexcept;
+```
+
+`read_monotonic()` reads exactly `CLOCK_MONOTONIC` on STD or
+`EVL_CLOCK_MONOTONIC` on EVL. It does not initialize, select another clock,
+retry, log, allocate, lock, throw, attach a thread or switch execution stage.
+It is independent of `Time::set_clock_source()`. Existing `Time::now()`,
+sleep and selectable clock behavior are unchanged; those methods are not
+substitutes for this checked correlation API.
+
+| Result | `native_error` | `timestamp_ns` |
+|---|---|---|
+| `None` | 0 | Checked nanoseconds, **including valid zero** |
+| `Native` | STD `errno`, or negated libevl negative error | 0, unusable |
+| `NotAttached` (EVL) | `EPERM` | 0, unusable; no clock call made |
+| `InvalidValue` | `EINVAL` | 0, unusable |
+| `Overflow` | `EOVERFLOW` | 0, unusable |
+
+Negative seconds, negative nanoseconds and nanoseconds >= 1,000,000,000 are
+rejected before conversion. Seconds and the complete nanosecond sum are checked
+before multiplication/addition. The supported result range is **0..UINT64_MAX
+nanoseconds**, limited also by the native `time_t` range. On the pinned amd64
+SDK it includes `18,446,744,073 s + 709,551,615 ns` exactly (about 584 years);
+the next nanosecond is rejected. Zero is not an error sentinel: check the
+result's boolean conversion. Timestamp fields on failure must never enter a
+clock exchange or arithmetic.
+
+On EVL this API requires successful attachment of the **calling thread**,
+in-band or OOB. This is a conservative API prerequisite: libevl 56's built-in
+clock read itself can run without attachment after initialization, but it has a
+POSIX fallback before initialization. Its attachment path calls `evl_init()`,
+which resolves the vDSO and primes the clock read in-band. CoreRaT checks
+`evl_get_self()` first instead of initializing lazily in a hot path. Attach
+in-band (for example via `corerat::Thread`) before using this function.
+Normal initialized libevl/vDSO operation is required; Valgrind's libevl fallback
+mode is not supported for OOB qualification. Resolve dynamic symbols and
+prefault/lock memory before OOB use. No additional stage restriction or stage
+switch is imposed by this clock API. See the official [clock API](
+https://v4.xenomai.org/core/user-api/clock/index.html).
+
+`UdpSocket` now uses **this same primitive** for receive timestamps and EVL
+absolute receive deadlines. `UdpClockDomain` remains a source-compatible alias
+of `ClockDomain`; existing `UdpClockDomain::LinuxMonotonic` /
+`UdpClockDomain::EvlMonotonic` code continues to compile. Receive provenance
+remains `UdpTimestampSource::UserspaceAfterReceive`. A post-receive clock error
+returns `UdpError::System` with the clock's positive native error, zero valid
+bytes and no usable timestamp; the datagram has already been consumed. EVL
+deadline failures are propagated before waiting, with the existing UDP error
+mapping. EVL deadlines additionally must fit the signed 64-bit nanosecond ABI
+and native `time_t`, even though a standalone clock read can exceed `INT64_MAX`.
+Finite waits, nonblocking zero-duration waits, interruption, truncation,
+route-preparation revocation and no-blind-retry semantics are unchanged.
+
+For MusicRaT's temporary clock bridge, replace direct platform reads/conversion
+with `corerat::read_monotonic()`, check the result, and use `timestamp_ns` and
+`domain` for local exchange timestamps. Require equality with the successful
+UDP receive result's `clock_domain`. If preserving the adapter's `UdpResult`
+bridge signature, map a clock failure to `UdpError::System` and copy
+`native_error`, keeping the output timestamp zero on failure. MusicRaT's
+protocol-level nonzero / `INT64_MAX` restrictions remain its own validation,
+not CoreRaT clock constraints. No MusicRaT source is changed here.
+
+Clock checkpoint validation (2026-11-04): native affected targets and STD/EVL
+SDK targets build with `-Werror`. Deterministic wrapped clock tests cover native
+errors, invalid fields, zero, range boundaries, conversion overflow and
+attachment rejection; UDP tests cover propagation and signed deadline limits.
+Native and SDK-built STD clock/UDP/threading tests pass. Wrapped EVL clock/UDP
+contracts pass; EVL `test_udp` remains **skipped (77), not an OOB runtime pass**.
+The complete native regression suite passes 11/11; the two-process STD loopback
+probe completes 100/100 exchanges on each peer with zero rejected packets.
+The SDK is RaTOS **v0.3.4**, GCC 14.2.0, libevl 56, amd64 kernel headers
+6.12.69-cip17; archive SHA-256:
+`dddb08f5685a47dcbcabd8949eba68323ea621a4a8c09104b3a0650a8c72c48b`.
+The digest matches the published release asset and dependencies are not
+overwritten. The pinned [qualification status](https://github.com/mattih11/CoreRaT/issues/4)
+records checkpoint evidence. Real EVL/EVL, mixed STD/EVL, zero-demotion,
+route-cache/link-loss recovery, actual EVL timeout/truncation/saturation/signal
+behavior and physical-NIC gates remain unverified. Local clock domains are not
+cross-host synchronized clocks; hardware timestamps and synchronization accuracy
+are neither implemented nor claimed.
 
 ### IPC modes
 

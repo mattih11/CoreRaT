@@ -1,6 +1,7 @@
 #pragma once
 
 #include <corerat/platform/duration.hpp>
+#include <corerat/platform/monotonic_clock.hpp>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -54,13 +55,6 @@ inline int udp_prepare(int fd, const sockaddr_in& peer) noexcept {
     const int result = evl_net_solicit(fd, reinterpret_cast<const sockaddr*>(&peer), 0);
     return result < 0 ? -result : 0;
 }
-inline int udp_now(uint64_t& timestamp) noexcept {
-    timespec now{};
-    const int error = evl_read_clock(EVL_CLOCK_MONOTONIC, &now);
-    if (error < 0) return -error;
-    timestamp = static_cast<uint64_t>(now.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(now.tv_nsec);
-    return 0;
-}
 inline ssize_t udp_send(int fd, std::span<const std::byte> bytes, const sockaddr_in& peer) noexcept {
     iovec iov{.iov_base = const_cast<std::byte*>(bytes.data()), .iov_len = bytes.size()};
     oob_msghdr message{};
@@ -80,13 +74,13 @@ inline ssize_t udp_receive(int fd, std::span<std::byte> bytes, sockaddr_in& peer
     message.msg_iovlen = 1;
     timespec deadline{};
     if (timeout.is_positive()) {
-        uint64_t now = 0;
-        const int error = udp_now(now);
-        if (error != 0) { errno = error; return -1; }
+        const auto now = read_monotonic();
+        if (!now) { errno = now.native_error; return -1; }
         const auto maximum = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
         const auto wait = static_cast<uint64_t>(timeout.count_ns());
-        if (now > maximum - wait) { errno = EOVERFLOW; return -1; }
-        const auto end = now + wait;
+        if (now.timestamp_ns > maximum - wait) { errno = EOVERFLOW; return -1; }
+        const auto end = now.timestamp_ns + wait;
+        if (!std::in_range<time_t>(end / 1'000'000'000ULL)) { errno = EOVERFLOW; return -1; }
         deadline.tv_sec = static_cast<time_t>(end / 1'000'000'000ULL);
         deadline.tv_nsec = static_cast<long>(end % 1'000'000'000ULL);
     }

@@ -2,6 +2,7 @@
 
 #include <corerat/platform/duration.hpp>
 #include <corerat/platform/platform.hpp>
+#include <corerat/platform/monotonic_clock.hpp>
 
 #include <algorithm>
 #include <array>
@@ -55,7 +56,7 @@ enum class UdpError {
     EmptyDatagramUnsupported,
 };
 
-enum class UdpClockDomain { LinuxMonotonic, EvlMonotonic };
+using UdpClockDomain = ClockDomain;
 enum class UdpTimestampSource { UserspaceAfterReceive };
 
 /** @brief Status plus payload metadata. Receive metadata is valid only on successful receive. */
@@ -234,10 +235,10 @@ public:
             return {.error = UdpError::Truncated};
         }
         if (peer.sin_family != AF_INET) return {.error = UdpError::System, .native_error = EAFNOSUPPORT};
-        uint64_t timestamp = 0;
-        const int error = detail::udp_now(timestamp);
-        if (error != 0) return {.error = UdpError::System, .native_error = error};
-        return {.bytes = static_cast<std::size_t>(count), .peer = from_native(peer), .received_at_ns = timestamp};
+        const auto timestamp = read_monotonic();
+        if (!timestamp) return {.error = UdpError::System, .native_error = timestamp.native_error};
+        return {.bytes = static_cast<std::size_t>(count), .peer = from_native(peer),
+                .received_at_ns = timestamp.timestamp_ns, .clock_domain = timestamp.domain};
     }
 
     [[nodiscard]] bool is_open() const noexcept { return fd_ >= 0; }
