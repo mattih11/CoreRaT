@@ -13,7 +13,7 @@ CoreRaT provides three independently usable layers:
 
 | Layer | Headers | What it does |
 |---|---|---|
-| **Platform** | `include/corerat/platform/` | `Thread`, `Mutex`, `Timestamp`, `Duration` — backed by `std::` (default) or Xenomai 4 EVL primitives |
+| **Platform** | `include/corerat/platform/` | `Thread`, `Mutex`, `Timestamp`, `Duration`, `UdpSocket` — backed by standard Linux (default) or Xenomai 4 EVL primitives |
 | **Messaging** | `include/corerat/messaging/` | Compile-time `MessageRegistry<>`, `WireMessage<T>`, `WireHeader` (RACK-compatible wire format), `MessageDefinition<>` |
 | **IPC** | `include/corerat/ipc/` | `Mailbox<>` with three backends: TiMS TCP, EVL SHM, EVL OOB UDP |
 | **Logging** | `include/corerat/logging/` | `RtLogger<>` — OOB-safe ring-buffer logger with `<<` stream API, `TerminalSink`, `TimsSink` |
@@ -38,6 +38,145 @@ CommRaT
 | `EVL` | `pthread` + `evl_attach_self`, `evl_mutex`, `evl_event` | `evl_read_clock` | EVL OOB ring buffer or OOB UDP |
 
 ### IPC modes
+
+For applications needing identical UDP packet semantics on STD and EVL, use
+[`corerat::UdpSocket`](include/corerat/platform/udp.hpp), linked through
+`CoreRaT::corerat`. It is independent of mailbox routing, TiMS, CommRaT and
+application serialization. The legacy `MailboxConfig.network` option below is
+EVL-only; it does not select UDP on STD.
+
+#### Portable UDP transport
+
+`UdpSocket` uses POSIX UDP on STD and `SOCK_OOB` with `oob_sendmsg()` /
+`oob_recvmsg()` on EVL. Both expose the same numeric IPv4 endpoint and bounded
+datagram API; neither performs DNS or defines an application wire format.
+This initial API is unicast-only with eight explicitly prepared destinations.
+It is a new transport prerequisite, not a clock-sync or musical-sync protocol.
+
+- Call `open(UdpConfig)`, `prepare_peer()` and `close()` in-band. Move operations
+  and destruction are also in-band. A socket has one I/O owner; join it before
+  closing, moving or reconfiguring. Setup never changes existing mailbox routes.
+- The default application payload limit is 1200 bytes; callers may select
+  1..65507 bytes and must account for their path MTU. Setup checks
+  `IP_MTU_DISCOVER=IP_PMTUDISC_DO`. This prohibits fragmentation on STD, but the
+  pinned EVL kernel can still fragment: EVL additionally rejects policy limits
+  above the named interface's MTU minus 28 IPv4/UDP header bytes at open time.
+  This is a setup snapshot, not continuous path-MTU monitoring. A smaller
+  cached route MTU or later MTU change still requires explicit recovery.
+  `MessageTooLarge` is explicit; increasing the policy limit is not a guarantee
+  that a path accepts it.
+- Sends are nonblocking; no retry loop or hidden queue is added. Receive with
+  zero duration is nonblocking, positive duration is a finite relative wait,
+  negative is invalid. `WouldBlock`, `Timeout`, `Interrupted`, truncation and
+  system errors are distinct; `native_error` preserves the positive errno.
+  Interrupted operations are not automatically restarted by this API. EVL
+  positive waits are converted to absolute `EVL_CLOCK_MONOTONIC` deadlines;
+  deadline overflow returns `System` with `EOVERFLOW`, never an infinite wait.
+  Zero-byte receives are valid, not EOF. STD can send empty datagrams; the
+  pinned EVL kernel cannot, so EVL returns `EmptyDatagramUnsupported` without
+  entering the send syscall. `capabilities().empty_datagrams` reports transmit
+  support. Use nonempty packets for portable protocols. Truncated packets are
+  consumed with zero valid payload bytes; do not use receive-buffer contents or
+  metadata on any error.
+- Receive results carry the sender endpoint and a **userspace-after-receive**
+  timestamp in Linux `CLOCK_MONOTONIC` or `EVL_CLOCK_MONOTONIC`, explicitly
+  identified. These are local clock domains, not synchronized across hosts.
+  The STD clock is independent of mutable `Time::set_clock_source()`.
+  Hardware/kernel ingress timestamping is not implemented or claimed.
+- Preparation bounds the send destinations, not receive admission. Consumers
+  must validate source endpoints, protocol/session identities, packet sizes and
+  sequences. UDP provides no authentication, delivery, deduplication or order.
+  STD preparation checks a route using a temporary UDP socket with the same
+  local IPv4/interface binding. It sends no packet and does not connect or
+  filter the actual I/O socket. Route availability is not peer reachability.
+- EVL requires an explicitly named, already-enabled network port and checks
+  driver capability. `require_oob_driver` defaults to true; setting it false is
+  an explicit diagnostic relaxation, not a POSIX socket fallback or permission
+  to claim deterministic wire latency. `capabilities()` reports that distinction.
+  Setup fails explicitly when the port, backend or required driver is unavailable.
+  In the pinned RaTOS **v0.3.4** SDK (libevl 56), `evl_net_open_port()` only
+  opens already-active OOB ports. Its `evl_net_devstat` has no `oob_port` bit.
+  Port state is not inferred from packet-pool occupancy. Current upstream docs
+  describe a newer `evl_net_open_dev()` / `oob_port` ABI; do not substitute that
+  ABI or the newer `MSG_PROBE` / `MSG_STEADY` flags into this SDK build.
+- EVL peer preparation checks `evl_net_solicit()` before accepting a destination,
+  using direct/on-link routing only, with no gateway or permanent-neighbour
+  flags. Repeat `prepare_peer()` in-band to refresh existing peer routing after
+  stopping the I/O owner. A failed refresh revokes the old prepared peer.
+  Sends use `MSG_DONTWAIT | MSG_DONTROUTE`. `RouteUnavailable` revokes
+  preparation on link/route errors. On a front-cache miss, the pinned kernel
+  can **already have offloaded the datagram in-band**, returning `EINPROGRESS`;
+  this becomes `RouteOffloaded` and also revokes preparation. The datagram may
+  be in flight: do not blindly retry it. Stop the I/O owner, re-prepare
+  in-band, then resume with protocol-level sequence/deduplication handling.
+  The pinned ABI cannot atomically prohibit all cache-miss offloads; successful
+  preparation is not perpetual route validity. Offloading a packet is distinct
+  from demoting the calling thread. Never substitute POSIX send/receive for
+  failed OOB calls.
+- EVL send/receive require an attached thread; use `corerat::Thread` and check
+  attachment before the loop. CoreRaT hot methods allocate no userspace memory,
+  take no mutexes, and perform no logging. Callers handle result codes and report diagnostics
+  from an in-band owner. Prefault/lock required memory and resolve dynamic
+  symbols before real-time operation (for example `LD_BIND_NOW=1`).
+
+The application-facing API is in `<corerat/platform/udp.hpp>`:
+
+```cpp
+// All operations below are noexcept and return explicit status.
+UdpResult UdpSocket::open(const UdpConfig&);
+UdpResult UdpSocket::prepare_peer(UdpEndpoint);
+UdpResult UdpSocket::send_to(std::span<const std::byte>, UdpEndpoint);
+UdpResult UdpSocket::receive(std::span<std::byte>, Duration timeout = {});
+UdpResult UdpSocket::close();
+bool UdpSocket::is_open() const;
+UdpEndpoint UdpSocket::local_endpoint() const;
+UdpCapabilities UdpSocket::capabilities() const;
+```
+
+`UdpEndpoint::parse(numeric_ipv4, host_order_port)` returns an optional endpoint.
+Port zero is allowed for local ephemeral binding, not for peers.
+`UdpResult` contains `error`, positive `native_error` when supplied by the
+backend, `bytes`, `peer`, `received_at_ns`, `clock_domain`, and `timestamp_source`;
+its boolean conversion means `error == UdpError::None`. Only successful receive
+results have valid receive metadata. Capabilities are setup snapshots.
+
+`test_udp` covers native loopback, lifecycle, endpoint validation, bounded peers,
+measured finite waits, signal interruption, truncation, moves, limits and clock
+provenance independent of `Time` clock selection. On EVL it checks
+configuration rejection then returns the explicit CTest skip code 77: it is
+**not** an OOB network runtime pass. The EVL-only `test_udp_evl_contract` uses
+link-wrapped calls with the actual SDK headers to check deadlines, errno,
+truncation, socket options, port rejection, attachment and route recovery
+without a kernel/network; its pass is **also not** an OOB runtime pass.
+`udp_probe` is a bounded two-peer echo
+exercise compiled for either platform:
+
+```text
+udp_probe send|echo local-ip local-port peer-ip peer-port interface|- count
+```
+
+Run the echo peer first and the send peer afterwards (initial echo wait is
+30 seconds; subsequent receives time out after two seconds).
+For STD loopback, use `127.0.0.1`, two distinct
+ports, and `-` for the interface. For EVL, provision matching IPv4 routes,
+EVL-enabled interfaces and ingress diversion/VLAN configuration first; a normal
+Linux UDP peer cannot bypass the EVL ingress classification requirements.
+EVL requires an OOB-capable NIC driver by default. The probe does not alter NIC,
+VLAN or global network configuration. On EVL it requires memory locking, eager
+executable symbol binding, successful attachment and OOB entry; it measures the
+thread's in-band-switch counter around the exchange and fails on demotions or
+ending in-band. It reports counts, errors and local userspace clock provenance,
+not latency or synchronization accuracy. Both peers must be in the same
+explicitly trusted test network. Do not send probes to arbitrary third-party
+endpoints. Do not enable ports, change VLANs or interrupt live graphs without
+operator approval.
+
+Before downstream adoption, validate native tests, pinned-SDK cross-build,
+EVL-kernel runtime and STD/EVL interoperability. Physical NIC/driver tests are
+required for timing claims. See the upstream [networking architecture](
+https://v4.xenomai.org/core/net/index.html) and [network API](
+https://v4.xenomai.org/core/user-api/net/index.html), plus [OOB I/O semantics](
+https://v4.xenomai.org/core/user-api/io/index.html).
 
 Three modes are available through `MailboxConfig` — same `Mailbox<>` API for all:
 
@@ -450,4 +589,3 @@ Source: <https://github.com/mattih11/RaTOS>
 
 GPL v3 — see LICENSE for the full text.
 The RACK wire protocol constants re-implemented here are also GPL v2.
-

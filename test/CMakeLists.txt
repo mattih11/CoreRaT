@@ -22,6 +22,22 @@ corerat_test(test_message_id)
 corerat_test(test_registry_utils)
 corerat_test(test_threading)
 corerat_test(test_wire_message_sizing)
+corerat_test(test_udp)
+set_tests_properties(test_udp PROPERTIES SKIP_RETURN_CODE 77 LABELS "unit;network")
+add_executable(udp_probe udp_probe.cpp)
+target_link_libraries(udp_probe PRIVATE corerat)
+if(CORERAT_PLATFORM STREQUAL "EVL")
+    target_link_options(udp_probe PRIVATE "LINKER:-z,now")
+    corerat_test(test_udp_evl_contract)
+    set_tests_properties(test_udp_evl_contract PROPERTIES LABELS "unit;network;contract")
+    foreach(symbol IN ITEMS evl_init evl_is_inband evl_get_self evl_net_open_port
+            evl_net_query_port evl_net_solicit evl_read_clock socket close setsockopt
+            ioctl bind getsockname oob_sendmsg oob_recvmsg)
+        target_link_options(test_udp_evl_contract PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+else()
+    target_link_options(test_udp PRIVATE "LINKER:--wrap=connect")
+endif()
 
 # RT logger test — requires corerat::Thread which calls evl_attach_self() on EVL.
 # Uses corerat_test() helper (links corerat INTERFACE which already carries EVL::evl
@@ -127,4 +143,3 @@ if(CORERAT_PLATFORM STREQUAL "EVL" AND CORERAT_IPC STREQUAL "EVL")
         TIMEOUT 30
         LABELS  "integration")
 endif()
-
